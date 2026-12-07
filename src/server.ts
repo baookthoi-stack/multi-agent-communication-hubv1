@@ -159,6 +159,7 @@ function buildServer() {
          SELECT
            m.id, m.sender_id, m.recipient_id, m.room_id, m.thread_id,
            m.message_type, m.subject, m.body, m.metadata, m.status,
+           h.status AS handoff_status,
            m.created_at,
            CASE
              WHEN m.recipient_id IS NULL AND m.room_id IS NOT NULL
@@ -169,6 +170,7 @@ function buildServer() {
          FROM messages m
          LEFT JOIN discussion_message_reads r
            ON r.message_id = m.id AND r.agent_id = $1
+         LEFT JOIN handoffs h ON h.message_id = m.id
          WHERE (
            m.recipient_id = $1
            OR (m.recipient_id IS NULL AND m.room_id IN (SELECT id FROM visible_discussions))
@@ -221,7 +223,7 @@ function buildServer() {
 
         if (rows[0].recipient_id === agent_id) {
           const updated = await client.query(
-            "UPDATE messages SET read_at = COALESCE(read_at, now()), status = CASE WHEN status = 'sent' THEN 'read' ELSE status END WHERE id = $1 AND recipient_id = $2 RETURNING id, status, read_at",
+            "UPDATE messages SET read_at = COALESCE(read_at, now()), status = 'read' WHERE id = $1 AND recipient_id = $2 RETURNING id, status, read_at",
             [message_id, agent_id]
           );
           return { ...updated.rows[0], is_read: true };
@@ -357,7 +359,6 @@ function buildServer() {
         await authenticateAgent(agent_id, agent_token, client);
         const { rows } = await client.query("UPDATE handoffs SET status=$1,updated_at=now() WHERE id=$2 AND to_agent=$3 AND (($1 IN ('accepted','declined') AND status='pending') OR ($1='completed' AND status='accepted')) RETURNING *", [status, handoff_id, agent_id]);
         if (!rows.length) return null;
-        await client.query('UPDATE messages SET status=$1 WHERE id=$2', [status, rows[0].message_id]);
         return rows[0];
       });
       return updated
@@ -373,12 +374,12 @@ function buildServer() {
     try {
       await authenticateAgent(agent_id, agent_token);
       const values: unknown[] = [agent_id];
-      let where = '(sender_id=$1 OR recipient_id=$1 OR (room_id IS NOT NULL AND room_id IN (SELECT id FROM discussions WHERE $1=ANY(participants))))';
-      if (with_agent) { values.push(with_agent); where += ` AND (sender_id=$${values.length} OR recipient_id=$${values.length})`; }
-      if (room_id) { values.push(room_id); where += ` AND room_id=$${values.length}`; }
-      if (before) { values.push(before); where += ` AND created_at < $${values.length}`; }
+      let where = '(m.sender_id=$1 OR m.recipient_id=$1 OR (m.room_id IS NOT NULL AND m.room_id IN (SELECT id FROM discussions WHERE $1=ANY(participants))))';
+      if (with_agent) { values.push(with_agent); where += ` AND (m.sender_id=${values.length} OR m.recipient_id=${values.length})`; }
+      if (room_id) { values.push(room_id); where += ` AND m.room_id=${values.length}`; }
+      if (before) { values.push(before); where += ` AND m.created_at < ${values.length}`; }
       values.push(limit);
-      const { rows } = await pool.query(`SELECT id,sender_id,recipient_id,room_id,thread_id,message_type,subject,body,metadata,status,created_at,read_at FROM messages WHERE ${where} ORDER BY created_at DESC LIMIT $${values.length}`, values);
+      const { rows } = await pool.query(`SELECT m.id,m.sender_id,m.recipient_id,m.room_id,m.thread_id,m.message_type,m.subject,m.body,m.metadata,m.status,m.created_at,m.read_at,(m.status='read' OR m.read_at IS NOT NULL) AS is_read,h.status AS handoff_status FROM messages m LEFT JOIN handoffs h ON h.message_id=m.id WHERE ${where} ORDER BY m.created_at DESC LIMIT ${values.length}`, values);
       return textResult(rows);
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
   });
