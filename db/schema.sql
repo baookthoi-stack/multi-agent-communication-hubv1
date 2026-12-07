@@ -38,7 +38,7 @@ WHERE status NOT IN ('sent', 'read');
 
 -- Existing installations created the wider inline messages_status_check.
 -- Narrow it once; leave it unchanged on subsequent application startups.
-DO $
+DO $$
 DECLARE
   current_definition TEXT;
 BEGIN
@@ -58,7 +58,7 @@ BEGIN
     ALTER TABLE messages
       ADD CONSTRAINT messages_status_check CHECK (status IN ('sent', 'read'));
   END IF;
-END $;
+END $$;
 
 COMMENT ON COLUMN messages.status IS
   'Message read state only: sent or read. Handoff workflow state is stored in handoffs.status.';
