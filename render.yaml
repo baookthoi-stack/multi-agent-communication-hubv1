@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: multi-agent-communication-hub
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: multi-agent-communication-hub-db
+          property: connectionString
+      - key: HUB_ADMIN_TOKEN
+        generateValue: true
+      - key: HUB_API_TOKEN
+        generateValue: true
+      - key: PGSSL
+        value: require
+
+databases:
+  - name: multi-agent-communication-hub-db
+    plan: free
