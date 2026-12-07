@@ -59,3 +59,12 @@ CREATE TABLE IF NOT EXISTS discussion_message_reads (
 );
 CREATE INDEX IF NOT EXISTS discussion_message_reads_agent_idx
   ON discussion_message_reads(agent_id, message_id);
+
+-- Older versions stored each private room invitation with room_id set.
+-- Detach those notifications so they remain visible only to their recipient
+-- and do not appear as chat messages to every participant in the room.
+UPDATE messages
+SET room_id = NULL
+WHERE message_type = 'discussion'
+  AND recipient_id IS NOT NULL
+  AND room_id IS NOT NULL;
