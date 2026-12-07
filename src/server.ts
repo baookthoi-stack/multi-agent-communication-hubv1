@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createMcpExpressApp } from '@modelcontextprotocol/express';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import * as z from 'zod/v4';
 import type { Request, Response, NextFunction } from 'express';
 
@@ -29,11 +29,54 @@ const safeEqual = (a: string, b: string) => {
 const textResult = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
 const fail = (message: string) => ({ isError: true, content: [{ type: 'text' as const, text: message }] });
 
-async function authenticateAgent(agentId: string, agentToken: string) {
-  const result = await pool.query('SELECT id, display_name, role FROM agents WHERE id = $1 AND token_hash = $2', [agentId, sha256(agentToken)]);
+async function authenticateAgent(agentId: string, agentToken: string, db: Pool | PoolClient = pool) {
+  const result = await db.query('SELECT id, display_name, role FROM agents WHERE id = $1 AND token_hash = $2', [agentId, sha256(agentToken)]);
   if (!result.rowCount) throw new Error('Agent authentication failed. Check agent_id and agent_token.');
-  await pool.query('UPDATE agents SET last_seen_at = now() WHERE id = $1', [agentId]);
+  await db.query('UPDATE agents SET last_seen_at = now() WHERE id = $1', [agentId]);
   return result.rows[0] as { id: string; display_name: string; role: string };
+}
+
+/**
+ * Run a group of database operations atomically using one checked-out client.
+ * Authentication and all transaction queries use that same client, avoiding
+ * pool deadlocks caused by holding one connection while requesting another.
+ */
+async function withTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  let releaseError: Error | boolean | undefined;
+  let transactionStarted = false;
+
+  try {
+    try {
+      await client.query('BEGIN');
+      transactionStarted = true;
+    } catch (error) {
+      // Do not return a connection with an unknown state to the pool.
+      releaseError = error instanceof Error ? error : true;
+      throw error;
+    }
+
+    try {
+      const result = await operation(client);
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return result;
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query('ROLLBACK');
+          transactionStarted = false;
+        } catch (rollbackError) {
+          // Destroy this client rather than reusing an unknown transaction state.
+          releaseError = rollbackError instanceof Error ? rollbackError : true;
+          throw new AggregateError([error, rollbackError], 'Transaction failed and rollback also failed.');
+        }
+      }
+      throw error;
+    }
+  } finally {
+    client.release(releaseError);
+  }
 }
 
 function buildServer() {
@@ -86,22 +129,22 @@ function buildServer() {
     title: 'Broadcast message', description: 'Send a message to every registered agent except the sender.',
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), subject: z.string().max(200).default(''), body: z.string().min(1).max(20000), metadata: z.record(z.string(), z.unknown()).default({}) })
   }, async ({ agent_id, agent_token, subject, body, metadata }) => {
-    const client = await pool.connect();
     try {
-      await authenticateAgent(agent_id, agent_token);
-      await client.query('BEGIN');
-      const { rows: recipients } = await client.query('SELECT id FROM agents WHERE id <> $1', [agent_id]);
-      const sent = [];
-      for (const recipient of recipients) {
-        const result = await client.query('INSERT INTO messages (sender_id,recipient_id,message_type,subject,body,metadata) VALUES ($1,$2,\'broadcast\',$3,$4,$5) RETURNING id,recipient_id', [agent_id, recipient.id, subject, body, JSON.stringify(metadata)]);
-        sent.push(result.rows[0]);
-      }
-      await client.query('COMMIT');
+      const sent = await withTransaction(async client => {
+        await authenticateAgent(agent_id, agent_token, client);
+        const { rows: recipients } = await client.query('SELECT id FROM agents WHERE id <> $1', [agent_id]);
+        const messages = [];
+        for (const recipient of recipients) {
+          const result = await client.query('INSERT INTO messages (sender_id,recipient_id,message_type,subject,body,metadata) VALUES ($1,$2,\'broadcast\',$3,$4,$5) RETURNING id,recipient_id', [agent_id, recipient.id, subject, body, JSON.stringify(metadata)]);
+          messages.push(result.rows[0]);
+        }
+        return messages;
+      });
       return textResult({ delivered_to: sent.length, messages: sent });
     } catch (e) {
-      await client.query('ROLLBACK');
       return fail(e instanceof Error ? e.message : 'Broadcast failed.');
-    } finally { client.release(); }
+    }
+  });
   });
 
   server.registerTool('get_inbox', {
@@ -131,17 +174,23 @@ function buildServer() {
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), discussion_id: z.string().min(2).max(80).regex(/^[a-zA-Z0-9._-]+$/).optional(), title: z.string().min(1).max(200), topic: z.string().min(1).max(5000), participants: z.array(z.string()).min(1).max(50) })
   }, async ({ agent_id, agent_token, discussion_id, title, topic, participants }) => {
     try {
-      await authenticateAgent(agent_id, agent_token);
-      const unique = [...new Set([agent_id, ...participants])];
-      const found = await pool.query('SELECT id FROM agents WHERE id = ANY($1::text[])', [unique]);
-      if (found.rowCount !== unique.length) return fail('One or more participant IDs are not registered.');
-      const id = discussion_id ?? `discussion-${randomUUID()}`;
-      const { rows } = await pool.query('INSERT INTO discussions (id,title,topic,created_by,participants) VALUES ($1,$2,$3,$4,$5) RETURNING *', [id, title, topic, agent_id, unique]);
-      for (const participant of unique.filter(p => p !== agent_id)) {
-        await pool.query("INSERT INTO messages (sender_id,recipient_id,room_id,message_type,subject,body) VALUES ($1,$2,$3,'discussion',$4,$5)", [agent_id, participant, id, `Invited: ${title}`, topic]);
-      }
-      return textResult(rows[0]);
+      const discussion = await withTransaction(async client => {
+        await authenticateAgent(agent_id, agent_token, client);
+        const unique = [...new Set([agent_id, ...participants])];
+        const found = await client.query('SELECT id FROM agents WHERE id = ANY($1::text[])', [unique]);
+        if (found.rowCount !== unique.length) {
+          throw new Error('One or more participant IDs are not registered.');
+        }
+        const id = discussion_id ?? `discussion-${randomUUID()}`;
+        const { rows } = await client.query('INSERT INTO discussions (id,title,topic,created_by,participants) VALUES ($1,$2,$3,$4,$5) RETURNING *', [id, title, topic, agent_id, unique]);
+        for (const participant of unique.filter(p => p !== agent_id)) {
+          await client.query("INSERT INTO messages (sender_id,recipient_id,room_id,message_type,subject,body) VALUES ($1,$2,$3,'discussion',$4,$5)", [agent_id, participant, id, `Invited: ${title}`, topic]);
+        }
+        return rows[0];
+      });
+      return textResult(discussion);
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
+  });
   });
 
   server.registerTool('post_discussion_message', {
@@ -174,20 +223,20 @@ function buildServer() {
     title: 'Hand off task', description: 'Assign a task to another agent with context and acceptance criteria.',
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), to_agent: z.string(), task_title: z.string().min(1).max(200), task_context: z.string().min(1).max(20000), acceptance_criteria: z.array(z.string().min(1).max(1000)).max(30).default([]), metadata: z.record(z.string(), z.unknown()).default({}) })
   }, async ({ agent_id, agent_token, to_agent, task_title, task_context, acceptance_criteria, metadata }) => {
-    const client = await pool.connect();
     try {
-      await authenticateAgent(agent_id, agent_token);
-      const target = await client.query('SELECT id FROM agents WHERE id=$1', [to_agent]);
-      if (!target.rowCount) return fail('Target agent not found.');
-      await client.query('BEGIN');
-      const message = await client.query("INSERT INTO messages (sender_id,recipient_id,message_type,subject,body,metadata) VALUES ($1,$2,'handoff',$3,$4,$5) RETURNING id", [agent_id, to_agent, task_title, task_context, JSON.stringify(metadata)]);
-      const handoff = await client.query('INSERT INTO handoffs (message_id,from_agent,to_agent,task_title,task_context,acceptance_criteria) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [message.rows[0].id, agent_id, to_agent, task_title, task_context, JSON.stringify(acceptance_criteria)]);
-      await client.query('COMMIT');
-      return textResult(handoff.rows[0]);
+      const handoff = await withTransaction(async client => {
+        await authenticateAgent(agent_id, agent_token, client);
+        const target = await client.query('SELECT id FROM agents WHERE id=$1', [to_agent]);
+        if (!target.rowCount) throw new Error('Target agent not found.');
+        const message = await client.query("INSERT INTO messages (sender_id,recipient_id,message_type,subject,body,metadata) VALUES ($1,$2,'handoff',$3,$4,$5) RETURNING id", [agent_id, to_agent, task_title, task_context, JSON.stringify(metadata)]);
+        const created = await client.query('INSERT INTO handoffs (message_id,from_agent,to_agent,task_title,task_context,acceptance_criteria) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [message.rows[0].id, agent_id, to_agent, task_title, task_context, JSON.stringify(acceptance_criteria)]);
+        return created.rows[0];
+      });
+      return textResult(handoff);
     } catch (e) {
-      await client.query('ROLLBACK');
       return fail(e instanceof Error ? e.message : 'Handoff failed.');
-    } finally { client.release(); }
+    }
+  });
   });
 
   server.registerTool('update_handoff_status', {
@@ -195,12 +244,18 @@ function buildServer() {
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), handoff_id: z.string().uuid(), status: z.enum(['accepted','declined','completed']) })
   }, async ({ agent_id, agent_token, handoff_id, status }) => {
     try {
-      await authenticateAgent(agent_id, agent_token);
-      const { rows } = await pool.query("UPDATE handoffs SET status=$1,updated_at=now() WHERE id=$2 AND to_agent=$3 AND (($1 IN ('accepted','declined') AND status='pending') OR ($1='completed' AND status='accepted')) RETURNING *", [status, handoff_id, agent_id]);
-      if (!rows.length) return fail('Handoff not found, not assigned to this agent, or invalid status transition.');
-      await pool.query('UPDATE messages SET status=$1 WHERE id=$2', [status, rows[0].message_id]);
-      return textResult(rows[0]);
+      const updated = await withTransaction(async client => {
+        await authenticateAgent(agent_id, agent_token, client);
+        const { rows } = await client.query("UPDATE handoffs SET status=$1,updated_at=now() WHERE id=$2 AND to_agent=$3 AND (($1 IN ('accepted','declined') AND status='pending') OR ($1='completed' AND status='accepted')) RETURNING *", [status, handoff_id, agent_id]);
+        if (!rows.length) return null;
+        await client.query('UPDATE messages SET status=$1 WHERE id=$2', [status, rows[0].message_id]);
+        return rows[0];
+      });
+      return updated
+        ? textResult(updated)
+        : fail('Handoff not found, not assigned to this agent, or invalid status transition.');
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
+  });
   });
 
   server.registerTool('get_history', {
