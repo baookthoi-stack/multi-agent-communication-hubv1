@@ -18,13 +18,50 @@ CREATE TABLE IF NOT EXISTS messages (
   subject TEXT NOT NULL DEFAULT '',
   body TEXT NOT NULL,
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-  status TEXT NOT NULL DEFAULT 'sent' CHECK (status IN ('sent','read','accepted','completed','declined')),
+  status TEXT NOT NULL DEFAULT 'sent' CHECK (status IN ('sent','read')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   read_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS messages_recipient_created_idx ON messages(recipient_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS messages_room_created_idx ON messages(room_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS messages_thread_idx ON messages(thread_id, created_at ASC);
+
+-- Normalize legacy message rows before narrowing the status constraint.
+-- Preserve old read markers, but move handoff outcomes to handoffs.status only.
+UPDATE messages
+SET read_at = COALESCE(read_at, created_at)
+WHERE status = 'read' AND read_at IS NULL;
+
+UPDATE messages
+SET status = CASE WHEN read_at IS NOT NULL THEN 'read' ELSE 'sent' END
+WHERE status NOT IN ('sent', 'read');
+
+-- Existing installations created the wider inline messages_status_check.
+-- Narrow it once; leave it unchanged on subsequent application startups.
+DO $
+DECLARE
+  current_definition TEXT;
+BEGIN
+  SELECT pg_get_constraintdef(oid)
+    INTO current_definition
+  FROM pg_constraint
+  WHERE conrelid = 'messages'::regclass
+    AND conname = 'messages_status_check';
+
+  IF current_definition IS NULL THEN
+    ALTER TABLE messages
+      ADD CONSTRAINT messages_status_check CHECK (status IN ('sent', 'read'));
+  ELSIF current_definition ILIKE '%accepted%'
+     OR current_definition ILIKE '%completed%'
+     OR current_definition ILIKE '%declined%' THEN
+    ALTER TABLE messages DROP CONSTRAINT messages_status_check;
+    ALTER TABLE messages
+      ADD CONSTRAINT messages_status_check CHECK (status IN ('sent', 'read'));
+  END IF;
+END $;
+
+COMMENT ON COLUMN messages.status IS
+  'Message read state only: sent or read. Handoff workflow state is stored in handoffs.status.';
 
 CREATE TABLE IF NOT EXISTS discussions (
   id TEXT PRIMARY KEY,
