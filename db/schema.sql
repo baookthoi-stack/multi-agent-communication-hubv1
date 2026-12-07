@@ -50,3 +50,12 @@ CREATE TABLE IF NOT EXISTS handoffs (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS handoffs_to_status_idx ON handoffs(to_agent, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS discussion_message_reads (
+  message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  read_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (message_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS discussion_message_reads_agent_idx
+  ON discussion_message_reads(agent_id, message_id);
