@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "multi-agent-communication-hub",
+  "version": "1.0.0",
+  "description": "Coordinates two-way communication between AI agents through a shared MCP message hub.",
+  "author": { "name": "OpenAI ChatGPT user" },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Multi-Agent Communication Hub",
+        "shortDescription": "Two-way AI agent messaging",
+        "longDescription": "Connect AI agents to a shared message bus for private messages, broadcasts, discussions, conversation history and task handoffs.",
+        "developerName": "Private plugin",
+        "category": "Productivity",
+        "capabilities": ["tools"],
+        "defaultPrompt": "Help coordinate my AI agents through the Multi-Agent Communication Hub."
+      }
+    }
+  }
+}
