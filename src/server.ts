@@ -147,24 +147,97 @@ function buildServer() {
   });
 
   server.registerTool('get_inbox', {
-    title: 'Get inbox', description: 'Read direct messages, broadcasts, discussion posts and handoff notices addressed to this agent.',
+    title: 'Get inbox', description: 'Read direct messages, broadcasts, discussion invitations and messages in rooms this agent participates in.',
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), unread_only: z.boolean().default(false), limit: z.number().int().min(1).max(100).default(30), before: z.string().datetime().optional() })
   }, async ({ agent_id, agent_token, unread_only, limit, before }) => {
     try {
       await authenticateAgent(agent_id, agent_token);
-      const { rows } = await pool.query(`SELECT id,sender_id,recipient_id,room_id,thread_id,message_type,subject,body,metadata,status,created_at,read_at FROM messages WHERE recipient_id=$1 ${unread_only ? "AND status='sent'" : ''} ${before ? 'AND created_at < $3' : ''} ORDER BY created_at DESC LIMIT $2`, before ? [agent_id, limit, before] : [agent_id, limit]);
+      const { rows } = await pool.query(
+        `WITH visible_discussions AS (
+           SELECT id FROM discussions WHERE $1 = ANY(participants)
+         )
+         SELECT
+           m.id, m.sender_id, m.recipient_id, m.room_id, m.thread_id,
+           m.message_type, m.subject, m.body, m.metadata, m.status,
+           m.created_at,
+           CASE
+             WHEN m.recipient_id IS NULL AND m.room_id IS NOT NULL
+               THEN (m.sender_id = $1 OR r.message_id IS NOT NULL)
+             ELSE (m.status = 'read' OR m.read_at IS NOT NULL)
+           END AS is_read,
+           COALESCE(r.read_at, m.read_at) AS read_at
+         FROM messages m
+         LEFT JOIN discussion_message_reads r
+           ON r.message_id = m.id AND r.agent_id = $1
+         WHERE (
+           m.recipient_id = $1
+           OR (m.recipient_id IS NULL AND m.room_id IN (SELECT id FROM visible_discussions))
+         )
+         AND (
+           NOT $2::boolean
+           OR (m.recipient_id = $1 AND m.status = 'sent' AND m.read_at IS NULL)
+           OR (
+             m.recipient_id IS NULL
+             AND m.room_id IN (SELECT id FROM visible_discussions)
+             AND m.sender_id <> $1
+             AND r.message_id IS NULL
+           )
+         )
+         AND ($4::timestamptz IS NULL OR m.created_at < $4)
+         ORDER BY m.created_at DESC, m.id DESC
+         LIMIT $3`,
+        [agent_id, unread_only, limit, before ?? null]
+      );
       return textResult(rows);
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
   });
 
   server.registerTool('mark_message_read', {
-    title: 'Mark message read', description: 'Mark a message addressed to the authenticated agent as read.',
+    title: 'Mark message read', description: 'Mark a private message or a room message visible to this agent as read. Room read state is tracked separately for each participant.',
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), message_id: z.string().uuid() })
   }, async ({ agent_id, agent_token, message_id }) => {
     try {
-      await authenticateAgent(agent_id, agent_token);
-      const { rows } = await pool.query("UPDATE messages SET status='read',read_at=now() WHERE id=$1 AND recipient_id=$2 RETURNING id,status,read_at", [message_id, agent_id]);
-      return rows.length ? textResult(rows[0]) : fail('Message not found or not addressed to this agent.');
+      const result = await withTransaction(async client => {
+        await authenticateAgent(agent_id, agent_token, client);
+        const { rows } = await client.query(
+          `SELECT m.id, m.recipient_id, m.room_id
+           FROM messages m
+           WHERE m.id = $1
+             AND (
+               m.recipient_id = $2
+               OR (
+                 m.recipient_id IS NULL
+                 AND m.room_id IS NOT NULL
+                 AND EXISTS (
+                   SELECT 1 FROM discussions d
+                   WHERE d.id = m.room_id AND $2 = ANY(d.participants)
+                 )
+               )
+             )
+           FOR UPDATE OF m`,
+          [message_id, agent_id]
+        );
+        if (!rows.length) return null;
+
+        if (rows[0].recipient_id === agent_id) {
+          const updated = await client.query(
+            "UPDATE messages SET read_at = COALESCE(read_at, now()), status = CASE WHEN status = 'sent' THEN 'read' ELSE status END WHERE id = $1 AND recipient_id = $2 RETURNING id, status, read_at",
+            [message_id, agent_id]
+          );
+          return { ...updated.rows[0], is_read: true };
+        }
+
+        const read = await client.query(
+          `INSERT INTO discussion_message_reads (message_id, agent_id)
+           VALUES ($1, $2)
+           ON CONFLICT (message_id, agent_id)
+           DO UPDATE SET read_at = COALESCE(discussion_message_reads.read_at, EXCLUDED.read_at)
+           RETURNING message_id, agent_id, read_at`,
+          [message_id, agent_id]
+        );
+        return { ...read.rows[0], is_read: true };
+      });
+      return result ? textResult(result) : fail('Message not found or this agent is not allowed to read it.');
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
   });
 
@@ -173,7 +246,7 @@ function buildServer() {
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), discussion_id: z.string().min(2).max(80).regex(/^[a-zA-Z0-9._-]+$/).optional(), title: z.string().min(1).max(200), topic: z.string().min(1).max(5000), participants: z.array(z.string()).min(1).max(50) })
   }, async ({ agent_id, agent_token, discussion_id, title, topic, participants }) => {
     try {
-      const discussion = await withTransaction(async client => {
+      const created = await withTransaction(async client => {
         await authenticateAgent(agent_id, agent_token, client);
         const unique = [...new Set([agent_id, ...participants])];
         const found = await client.query('SELECT id FROM agents WHERE id = ANY($1::text[])', [unique]);
@@ -181,13 +254,20 @@ function buildServer() {
           throw new Error('One or more participant IDs are not registered.');
         }
         const id = discussion_id ?? `discussion-${randomUUID()}`;
-        const { rows } = await client.query('INSERT INTO discussions (id,title,topic,created_by,participants) VALUES ($1,$2,$3,$4,$5) RETURNING *', [id, title, topic, agent_id, unique]);
+        const { rows } = await client.query(
+          'INSERT INTO discussions (id,title,topic,created_by,participants) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+          [id, title, topic, agent_id, unique]
+        );
+        // Invitations are private inbox notifications, not room transcript entries.
         for (const participant of unique.filter(p => p !== agent_id)) {
-          await client.query("INSERT INTO messages (sender_id,recipient_id,room_id,message_type,subject,body) VALUES ($1,$2,$3,'discussion',$4,$5)", [agent_id, participant, id, `Invited: ${title}`, topic]);
+          await client.query(
+            "INSERT INTO messages (sender_id,recipient_id,message_type,subject,body) VALUES ($1,$2,'discussion',$3,$4)",
+            [agent_id, participant, `Invited: ${title}`, topic]
+          );
         }
         return rows[0];
       });
-      return textResult(discussion);
+      return textResult(created);
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
   });
 
@@ -196,23 +276,55 @@ function buildServer() {
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), discussion_id: z.string(), body: z.string().min(1).max(20000), reply_to: z.string().uuid().optional() })
   }, async ({ agent_id, agent_token, discussion_id, body, reply_to }) => {
     try {
-      await authenticateAgent(agent_id, agent_token);
-      const room = await pool.query("SELECT participants FROM discussions WHERE id=$1 AND status='open'", [discussion_id]);
-      if (!room.rowCount || !(room.rows[0].participants as string[]).includes(agent_id)) return fail('Discussion not found, closed, or agent is not a participant.');
-      const { rows } = await pool.query("INSERT INTO messages (sender_id,room_id,thread_id,message_type,body) VALUES ($1,$2,$3,'discussion',$4) RETURNING id,created_at", [agent_id, discussion_id, reply_to ?? null, body]);
-      return textResult(rows[0]);
+      const message = await withTransaction(async client => {
+        await authenticateAgent(agent_id, agent_token, client);
+        const room = await client.query(
+          "SELECT participants FROM discussions WHERE id=$1 AND status='open' FOR SHARE",
+          [discussion_id]
+        );
+        if (!room.rowCount || !(room.rows[0].participants as string[]).includes(agent_id)) {
+          throw new Error('Discussion not found, closed, or agent is not a participant.');
+        }
+        if (reply_to) {
+          const parent = await client.query(
+            "SELECT id FROM messages WHERE id=$1 AND room_id=$2 AND message_type='discussion'",
+            [reply_to, discussion_id]
+          );
+          if (!parent.rowCount) throw new Error('reply_to must reference a message in this discussion.');
+        }
+        const { rows } = await client.query(
+          "INSERT INTO messages (sender_id,room_id,thread_id,message_type,body) VALUES ($1,$2,$3,'discussion',$4) RETURNING id,created_at",
+          [agent_id, discussion_id, reply_to ?? null, body]
+        );
+        return rows[0];
+      });
+      return textResult(message);
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
   });
 
   server.registerTool('get_discussion', {
-    title: 'Get discussion', description: 'Read discussion metadata and chronological messages.',
+    title: 'Get discussion', description: 'Read discussion metadata and chronological messages visible to this participant, including this agent’s read state for each message.',
     inputSchema: z.object({ agent_id: z.string(), agent_token: z.string(), discussion_id: z.string() })
   }, async ({ agent_id, agent_token, discussion_id }) => {
     try {
       await authenticateAgent(agent_id, agent_token);
-      const room = await pool.query('SELECT * FROM discussions WHERE id=$1 AND $2=ANY(participants)', [discussion_id, agent_id]);
+      const room = await pool.query(
+        'SELECT * FROM discussions WHERE id=$1 AND $2=ANY(participants)',
+        [discussion_id, agent_id]
+      );
       if (!room.rowCount) return fail('Discussion not found or access denied.');
-      const messages = await pool.query('SELECT id,sender_id,thread_id,body,created_at FROM messages WHERE room_id=$1 ORDER BY created_at ASC', [discussion_id]);
+      const messages = await pool.query(
+        `SELECT
+           m.id, m.sender_id, m.thread_id, m.body, m.created_at,
+           (m.sender_id = $2 OR r.message_id IS NOT NULL) AS is_read,
+           r.read_at
+         FROM messages m
+         LEFT JOIN discussion_message_reads r
+           ON r.message_id = m.id AND r.agent_id = $2
+         WHERE m.room_id = $1 AND m.message_type = 'discussion'
+         ORDER BY m.created_at ASC, m.id ASC`,
+        [discussion_id, agent_id]
+      );
       return textResult({ discussion: room.rows[0], messages: messages.rows });
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
   });
