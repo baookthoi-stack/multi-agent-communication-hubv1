@@ -145,7 +145,6 @@ function buildServer() {
       return fail(e instanceof Error ? e.message : 'Broadcast failed.');
     }
   });
-  });
 
   server.registerTool('get_inbox', {
     title: 'Get inbox', description: 'Read direct messages, broadcasts, discussion posts and handoff notices addressed to this agent.',
@@ -190,7 +189,6 @@ function buildServer() {
       });
       return textResult(discussion);
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
-  });
   });
 
   server.registerTool('post_discussion_message', {
@@ -237,7 +235,6 @@ function buildServer() {
       return fail(e instanceof Error ? e.message : 'Handoff failed.');
     }
   });
-  });
 
   server.registerTool('update_handoff_status', {
     title: 'Update handoff status', description: 'Accept, decline or complete a task handoff assigned to this agent.',
@@ -255,7 +252,6 @@ function buildServer() {
         ? textResult(updated)
         : fail('Handoff not found, not assigned to this agent, or invalid status transition.');
     } catch (e) { return fail(e instanceof Error ? e.message : 'Request failed.'); }
-  });
   });
 
   server.registerTool('get_history', {
